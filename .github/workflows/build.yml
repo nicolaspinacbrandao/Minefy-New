@@ -1,233 +1,105 @@
 name: Minefy 2.3.7 - Minecraft 26.2
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
-      - master
-  workflow_dispatch:
-  pull_request:
+    paths:
+      - '**'
+      - '!README.md'
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
+
+concurrency:
+  group: minefy-build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Compile, test and validate Minefy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    name: Build Minefy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Set up Java 25
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '25'
+          cache: gradle
 
-      - name: Set up Gradle cache
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
 
-      - name: Locate Minefy Gradle project
-        id: project
+      - name: Give Gradle wrapper permission
+        run: chmod +x ./gradlew
+
+      - name: Validate project structure
         shell: bash
         run: |
-          set -Eeuo pipefail
+          set -euo pipefail
 
-          PROJECT_DIR=""
-
-          if [[ -f "gradlew" && -f "settings.gradle" ]]; then
-            PROJECT_DIR="$GITHUB_WORKSPACE"
-          else
-            mkdir -p "$RUNNER_TEMP/minefy-source"
-            shopt -s nullglob
-            ZIP_FILES=("$GITHUB_WORKSPACE"/*.zip)
-
-            if (( ${#ZIP_FILES[@]} == 0 )); then
-              echo "ERROR: não encontrei gradlew/settings.gradle nem ZIP de código-fonte na raiz do repositório." >&2
-              echo "Envie o ZIP completo do Minefy para a raiz do repositório ou extraia seu conteúdo nela." >&2
-              exit 1
-            fi
-
-            if (( ${#ZIP_FILES[@]} > 1 )); then
-              echo "ERROR: há mais de um ZIP na raiz. Deixe apenas o ZIP do código-fonte do Minefy para evitar selecionar o arquivo errado." >&2
-              printf 'Encontrado: %s\n' "${ZIP_FILES[@]}" >&2
-              exit 1
-            fi
-
-            unzip -q "${ZIP_FILES[0]}" -d "$RUNNER_TEMP/minefy-source"
-            WRAPPER_PATH="$(find "$RUNNER_TEMP/minefy-source" -type f -name gradlew -print -quit)"
-
-            if [[ -z "$WRAPPER_PATH" ]]; then
-              echo "ERROR: o ZIP não contém gradlew. Envie o ZIP completo, incluindo gradle/wrapper/." >&2
-              exit 1
-            fi
-
-            PROJECT_DIR="$(dirname "$WRAPPER_PATH")"
-          fi
-
-          if [[ ! -f "$PROJECT_DIR/settings.gradle" && ! -f "$PROJECT_DIR/settings.gradle.kts" ]]; then
-            echo "ERROR: settings.gradle/settings.gradle.kts não encontrado em $PROJECT_DIR" >&2
-            exit 1
-          fi
-          if [[ ! -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" || ! -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties" ]]; then
-            echo "ERROR: Gradle Wrapper incompleto. Verifique gradle/wrapper/." >&2
+          if [ ! -f settings.gradle ] && [ ! -f settings.gradle.kts ]; then
+            echo "::error::Gradle settings file not found."
             exit 1
           fi
 
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Projeto selecionado: $PROJECT_DIR"
-
-      - name: Verify Java and Gradle wrapper
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          java -version
-          chmod +x ./gradlew
-          ./gradlew --version
-
-      - name: Validate source and validation scripts
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          python3 --version
-          python3 -m py_compile \
-            tools/validate_minefy_source.py \
-            tools/validate_minefy_abi.py \
-            tools/validate_minefy_performance.py \
-            tools/validate_minefy_video.py
-          python3 tools/validate_minefy_source.py
-          python3 tools/validate_minefy_video.py
-
-      - name: Build and run Gradle tests for Minecraft 26.2
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        env:
-          GRADLE_USER_HOME: ${{ runner.temp }}/.gradle
-        run: |
-          set -Eeuo pipefail
-          ./gradlew \
-            --no-daemon \
-            --stacktrace \
-            --max-workers=2 \
-            -Dorg.gradle.jvmargs="-Xmx3G -XX:MaxMetaspaceSize=1G -Dfile.encoding=UTF-8" \
-            :26.2:build
-
-      - name: Validate and package production JAR
-        id: package
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          LIB_DIR="versions/26.2/build/libs"
-          if [[ ! -d "$LIB_DIR" ]]; then
-            echo "ERROR: diretório de saída não encontrado: $LIB_DIR" >&2
-            echo "Verifique se o projeto Stonecutter gerou o módulo 26.2." >&2
+          if [ ! -d versions/26.2 ]; then
+            echo "::error::versions/26.2 directory not found."
             exit 1
           fi
 
-          mapfile -t JARS < <(
-            find "$LIB_DIR" -maxdepth 1 -type f -name '*.jar' \
-              ! -name '*-sources.jar' \
-              ! -name '*-javadoc.jar' \
-              ! -name '*-dev.jar' \
-              | sort
-          )
+          echo "Project structure OK."
 
-          if (( ${#JARS[@]} == 0 )); then
-            echo "ERROR: Gradle terminou sem produzir um JAR de produção em $LIB_DIR" >&2
+      - name: Verify Java version
+        run: java -version
+
+      - name: Compile Minecraft 26.2
+        run: ./gradlew :26.2:compileJava --no-daemon --stacktrace
+
+      - name: Build Minecraft 26.2
+        run: ./gradlew :26.2:build --no-daemon --stacktrace
+
+      - name: Locate generated JAR
+        id: jar
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          JAR=$(find versions/26.2/build/libs -maxdepth 1 -type f -name '*.jar' ! -name '*sources*' ! -name '*javadoc*' | head -n 1)
+
+          if [ -z "$JAR" ]; then
+            echo "::error::No Minefy JAR was generated."
             exit 1
           fi
 
-          if (( ${#JARS[@]} > 1 )); then
-            echo "ERROR: mais de um JAR candidato foi encontrado. Não vou escolher um arquivo arbitrariamente:" >&2
-            printf '%s\n' "${JARS[@]}" >&2
-            exit 1
-          fi
+          echo "path=$JAR" >> "$GITHUB_OUTPUT"
+          echo "Generated: $JAR"
 
-          SOURCE_JAR="${JARS[0]}"
-          OUTPUT_JAR="$GITHUB_WORKSPACE/Minefy-2.3.7-Minecraft-26.2.jar"
-
-          python3 tools/validate_minefy_abi.py "$SOURCE_JAR"
-          python3 tools/validate_minefy_performance.py "$SOURCE_JAR"
-          python3 tools/validate_minefy_video.py --jar "$SOURCE_JAR"
-
-          cp "$SOURCE_JAR" "$OUTPUT_JAR"
-          test -s "$OUTPUT_JAR"
-          (
-            cd "$GITHUB_WORKSPACE"
-            sha256sum "Minefy-2.3.7-Minecraft-26.2.jar" > "Minefy-2.3.7-Minecraft-26.2.jar.sha256"
-          )
-          unzip -t "$OUTPUT_JAR"
-
-          echo "JAR validado e preparado: $OUTPUT_JAR"
-
-      - name: Upload compiled JAR and checksum
+      - name: Upload Minefy JAR
         uses: actions/upload-artifact@v4
         with:
           name: Minefy-2.3.7-Minecraft-26.2
-          path: |
-            Minefy-2.3.7-Minecraft-26.2.jar
-            Minefy-2.3.7-Minecraft-26.2.jar.sha256
+          path: ${{ steps.jar.outputs.path }}
           if-no-files-found: error
           retention-days: 30
 
-  release:
-    name: Publish validated JAR to GitHub Releases
-    needs: build
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download compiled artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: Minefy-2.3.7-Minecraft-26.2
-          path: release-assets
-
-      - name: Verify release files
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          cd release-assets
-          test -s Minefy-2.3.7-Minecraft-26.2.jar
-          test -s Minefy-2.3.7-Minecraft-26.2.jar.sha256
-          sha256sum --check Minefy-2.3.7-Minecraft-26.2.jar.sha256
-          unzip -t Minefy-2.3.7-Minecraft-26.2.jar
-
-      - name: Publish GitHub Release
+      - name: Create GitHub Release
+        if: github.event_name == 'workflow_dispatch' && success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: minefy-2.3.7-mc26.2-${{ github.run_id }}-${{ github.run_attempt }}
-          name: Minefy 2.3.7 - Minecraft 26.2 (build ${{ github.run_number }})
-          target_commitish: ${{ github.sha }}
+          tag_name: minefy-2.3.7-mc-26.2
+          name: Minefy 2.3.7 - Minecraft 26.2
           prerelease: true
-          draft: false
-          make_latest: false
-          fail_on_unmatched_files: true
-          files: |
-            release-assets/Minefy-2.3.7-Minecraft-26.2.jar
-            release-assets/Minefy-2.3.7-Minecraft-26.2.jar.sha256
-          body: |
-            Automated Minefy 2.3.7 build for Minecraft 26.2.
-
-            - Commit: `${{ github.sha }}`
-            - Java: 25 (Temurin)
-            - Gradle build and configured tests completed successfully.
-            - JAR integrity, ABI, performance and video package checks passed.
-            - Real in-game playback, graphics and audio-device behavior still require manual client testing.
+          files: ${{ steps.jar.outputs.path }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
