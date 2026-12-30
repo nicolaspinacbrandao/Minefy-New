@@ -6,30 +6,36 @@ on:
     branches:
       - main
       - master
-  pull_request:
-    branches:
-      - main
-      - master
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: minefy-2.3.7-mc26.2-${{ github.ref }}
+  group: minefy-237-mc262-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Detect project, test and build Minefy 26.2
-    runs-on: ubuntu-latest
+    name: Validate, Test and Build Minefy
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
 
     steps:
-      - name: Download repository
-        uses: actions/checkout@v7
+      # --------------------------------------------------
+      # 1. DOWNLOAD
+      # --------------------------------------------------
 
-      - name: Find the actual Minefy 2.3.7 / Minecraft 26.2 project
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # --------------------------------------------------
+      # 2. LOCATE THE CORRECT SOURCE
+      # --------------------------------------------------
+
+      - name: Locate Minefy 2.3.7 source
         id: locate
         shell: bash
         run: |
@@ -39,98 +45,174 @@ jobs:
             local dir="$1"
 
             [[ -f "$dir/gradlew" ]] || return 1
+            [[ -f "$dir/gradle/wrapper/gradle-wrapper.jar" ]] || return 1
+            [[ -f "$dir/gradle/wrapper/gradle-wrapper.properties" ]] || return 1
             [[ -f "$dir/settings.gradle" ]] || return 1
             [[ -f "$dir/build.gradle" ]] || return 1
-            [[ -f "$dir/gradle/wrapper/gradle-wrapper.properties" ]] || return 1
+            [[ -f "$dir/gradle.properties" ]] || return 1
             [[ -f "$dir/versions/26.2/gradle.properties" ]] || return 1
-            [[ -d "$dir/musicplayer-lavaplayer" ]] || return 1
-            [[ -d "$dir/musicplayer-lavaplayer-api" ]] || return 1
-            [[ -d "$dir/musicplayer-video" ]] || return 1
+
+            [[ -f "$dir/musicplayer-lavaplayer/build.gradle" ]] || return 1
+            [[ -f "$dir/musicplayer-lavaplayer-api/build.gradle" ]] || return 1
+            [[ -f "$dir/musicplayer-video/build.gradle" ]] || return 1
+
+            [[ -f "$dir/src/main/java/info/u_team/music_player/minefy/ui/MinefyScreen.java" ]] || return 1
+
+            [[ -f "$dir/musicplayer-lavaplayer/src/main/java/info/u_team/music_player/lavaplayer/output/AudioOutput.java" ]] || return 1
+
+            [[ -f "$dir/musicplayer-lavaplayer/src/main/java/info/u_team/music_player/lavaplayer/output/Pcm16AudioConverter.java" ]] || return 1
+
+            [[ -f "$dir/musicplayer-lavaplayer/src/test/java/info/u_team/music_player/lavaplayer/output/Pcm16AudioConverterTest.java" ]] || return 1
+
+            [[ -f "$dir/musicplayer-video/src/main/java/info/u_team/music_player/video/MinefyVideoDecoder.java" ]] || return 1
 
             grep -Fq '"26.2"' "$dir/settings.gradle" || return 1
             grep -Fxq 'deps.minecraft=26.2' "$dir/versions/26.2/gradle.properties" || return 1
-            grep -Fxq 'mod_version=2.3.7' "$dir/gradle.properties" || return 1
+            grep -Eq '^mod_version=2\.3\.7$' "$dir/gradle.properties" || return 1
+
+            # Confirm JUnit launcher is configured in all tested modules.
+            grep -Fq 'org.junit.platform:junit-platform-launcher' "$dir/build.gradle" || return 1
+            grep -Fq 'org.junit.platform:junit-platform-launcher' "$dir/musicplayer-lavaplayer/build.gradle" || return 1
+            grep -Fq 'org.junit.platform:junit-platform-launcher' "$dir/musicplayer-video/build.gradle" || return 1
+
             return 0
           }
 
           PROJECT_DIR=""
 
+          # Prefer the latest corrected archive.
+          PREFERRED="$GITHUB_WORKSPACE/Minefy-2.3.7-Minecraft-26.2-CORRIGIDO-COMPILACAO.zip"
+
           if is_minefy_project "$GITHUB_WORKSPACE"; then
             PROJECT_DIR="$GITHUB_WORKSPACE"
-          fi
+          else
+            ZIP_LIST=()
 
-          if [[ -z "$PROJECT_DIR" ]]; then
-            ZIP_INDEX=0
-            while IFS= read -r -d '' ZIP_FILE; do
-              ZIP_INDEX=$((ZIP_INDEX + 1))
-              EXTRACT_DIR="$RUNNER_TEMP/minefy-source-$ZIP_INDEX"
-              mkdir -p "$EXTRACT_DIR"
+            if [[ -f "$PREFERRED" ]]; then
+              ZIP_LIST+=("$PREFERRED")
+            fi
 
-              echo "Inspecting source archive: $ZIP_FILE"
-              if ! unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"; then
-                echo "Skipping invalid ZIP: $ZIP_FILE"
+            while IFS= read -r -d '' ARCHIVE; do
+              if [[ "$ARCHIVE" != "$PREFERRED" ]]; then
+                ZIP_LIST+=("$ARCHIVE")
+              fi
+            done < <(
+              find "$GITHUB_WORKSPACE" \
+                -type f \
+                -iname 'Minefy*.zip' \
+                -not -path '*/.git/*' \
+                -print0 | sort -z
+            )
+
+            INDEX=0
+
+            for ARCHIVE in "${ZIP_LIST[@]}"; do
+              INDEX=$((INDEX + 1))
+              EXTRACT="$RUNNER_TEMP/minefy-source-$INDEX"
+
+              mkdir -p "$EXTRACT"
+
+              echo "Checking source archive: $ARCHIVE"
+
+              if ! unzip -tq "$ARCHIVE"; then
+                echo "Invalid archive, skipping."
                 continue
               fi
 
+              unzip -q "$ARCHIVE" -d "$EXTRACT"
+
               while IFS= read -r -d '' WRAPPER; do
-                CANDIDATE_DIR="$(dirname "$WRAPPER")"
-                if is_minefy_project "$CANDIDATE_DIR"; then
-                  PROJECT_DIR="$CANDIDATE_DIR"
+                CANDIDATE="$(dirname "$WRAPPER")"
+
+                if is_minefy_project "$CANDIDATE"; then
+                  PROJECT_DIR="$CANDIDATE"
                   break
                 fi
-              done < <(find "$EXTRACT_DIR" -type f -name gradlew -not -path '*/.gradle/*' -print0)
+
+              done < <(
+                find "$EXTRACT" \
+                  -type f \
+                  -name gradlew \
+                  -not -path '*/.gradle/*' \
+                  -print0
+              )
 
               if [[ -n "$PROJECT_DIR" ]]; then
                 break
               fi
-            done < <(find "$GITHUB_WORKSPACE" -type f -iname '*.zip' -not -path '*/.git/*' -print0)
+            done
           fi
 
           if [[ -z "$PROJECT_DIR" ]]; then
-            echo "::error::Minefy 2.3.7 / Minecraft 26.2 project was not found."
-            echo "The repository must contain either the complete Gradle project or a ZIP containing gradlew, settings.gradle, build.gradle, versions/26.2/gradle.properties and the three musicplayer modules."
-            echo "Files at repository root:"
-            ls -la "$GITHUB_WORKSPACE"
+            echo "::error::Valid Minefy 2.3.7 Minecraft 26.2 source was not found."
+
+            echo "Expected source must contain:"
+            echo "- Complete Gradle wrapper"
+            echo "- Stonecutter Minecraft 26.2"
+            echo "- PCM16 audio converter and regression tests"
+            echo "- Lavaplayer, API and video modules"
+            echo "- JUnit Platform launcher dependencies"
+
+            find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -print | sort
             exit 1
           fi
 
           PROJECT_DIR="$(realpath "$PROJECT_DIR")"
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Using Minefy project at: $PROJECT_DIR"
-          echo "Minecraft target: $(grep '^deps.minecraft=' "$PROJECT_DIR/versions/26.2/gradle.properties")"
-          echo "Minefy version: $(grep '^mod_version=' "$PROJECT_DIR/gradle.properties")"
 
-      - name: Install Java 21 for audio and video modules
-        uses: actions/setup-java@v6
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          echo "Minefy source selected:"
+          echo "$PROJECT_DIR"
+
+          echo "Minecraft:"
+          grep '^deps.minecraft=' "$PROJECT_DIR/versions/26.2/gradle.properties"
+
+          echo "Minefy:"
+          grep '^mod_version=' "$PROJECT_DIR/gradle.properties"
+
+      # --------------------------------------------------
+      # 3. JAVA ENVIRONMENT
+      # --------------------------------------------------
+
+      - name: Install Java 21
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Install Java 25 for Minecraft 26.2
-        uses: actions/setup-java@v6
+      - name: Install Java 25
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '25'
 
-      - name: Configure Gradle cache and wrapper validation
-        uses: gradle/actions/setup-gradle@v6
+      - name: Configure Gradle
+        uses: gradle/actions/setup-gradle@v4
 
-      - name: Verify both Java toolchains
+      - name: Verify Java toolchains
         shell: bash
         run: |
           set -euo pipefail
+
+          echo "Default Java:"
           java --version
 
-          if [[ -z "${JAVA_HOME_21_X64:-}" || ! -x "$JAVA_HOME_21_X64/bin/java" ]]; then
-            echo "::error::Java 21 toolchain is missing."
-            env | grep -E '^JAVA_HOME' || true
+          if [[ -z "${JAVA_HOME_21_X64:-}" ]]; then
+            echo "::error::Java 21 toolchain not registered."
             exit 1
           fi
 
+          echo "Java 21:"
           "$JAVA_HOME_21_X64/bin/java" --version
-          echo "Java 25 Gradle runtime: $JAVA_HOME"
 
-      - name: Validate source and Python checks
+          echo "Java 25:"
+          "$JAVA_HOME/bin/java" --version
+
+      # --------------------------------------------------
+      # 4. SOURCE VALIDATION
+      # --------------------------------------------------
+
+      - name: Validate Python scripts
         working-directory: ${{ steps.locate.outputs.dir }}
         shell: bash
         run: |
@@ -142,65 +224,54 @@ jobs:
             tools/validate_minefy_performance.py \
             tools/validate_minefy_video.py
 
+      - name: Validate Minefy source
+        working-directory: ${{ steps.locate.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
           python3 tools/validate_minefy_source.py
           python3 tools/validate_minefy_video.py
 
-      - name: Ensure JUnit Platform launcher in all test modules
+      # --------------------------------------------------
+      # 5. BUILD AND TEST
+      # --------------------------------------------------
+
+      - name: Prepare Gradle wrapper
         working-directory: ${{ steps.locate.outputs.dir }}
-        shell: bash
         run: |
-          set -euo pipefail
-          python3 - <<'PYTHON'
-          from pathlib import Path
-
-          modules = {
-              "build.gradle": (
-                  'testImplementation "org.junit.jupiter:junit-jupiter"',
-                  'testRuntimeOnly "org.junit.platform:junit-platform-launcher"'
-              ),
-              "musicplayer-lavaplayer/build.gradle": (
-                  'testImplementation "org.junit.jupiter:junit-jupiter"',
-                  'testRuntimeOnly "org.junit.platform:junit-platform-launcher"'
-              ),
-              "musicplayer-video/build.gradle": (
-                  "testImplementation 'org.junit.jupiter:junit-jupiter'",
-                  "testRuntimeOnly 'org.junit.platform:junit-platform-launcher'"
-              ),
-          }
-
-          for relative, (marker, launcher_line) in modules.items():
-              path = Path(relative)
-              if not path.is_file():
-                  raise SystemExit(f"Missing Gradle file: {relative}")
-
-              content = path.read_text(encoding="utf-8")
-
-              if "org.junit.platform:junit-platform-launcher" in content:
-                  print(f"Already configured: {relative}")
-                  continue
-
-              if content.count(marker) != 1:
-                  raise SystemExit(f"Cannot safely patch JUnit dependency in {relative}")
-
-              indent = "    " if relative.startswith("musicplayer-video/") else "\t"
-              content = content.replace(
-                  marker,
-                  marker + "\n" + indent + launcher_line,
-                  1
-              )
-
-              path.write_text(content, encoding="utf-8")
-              print(f"Added JUnit Platform launcher: {relative}")
-          PYTHON
-
-      - name: Build the Stonecutter Minecraft 26.2 project
-        working-directory: ${{ steps.locate.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
           chmod +x ./gradlew
           ./gradlew --version
 
+      - name: Clean previous build outputs
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          ./gradlew clean \
+            --no-daemon \
+            --stacktrace \
+            --console=plain
+
+      - name: Compile and test audio module
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          ./gradlew :musicplayer-lavaplayer:test \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            --max-workers=2
+
+      - name: Compile and test video module
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          ./gradlew :musicplayer-video:test \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            --max-workers=2
+
+      - name: Build Minecraft 26.2 with all checks
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
           ./gradlew :26.2:build \
             --no-daemon \
             --stacktrace \
@@ -208,62 +279,117 @@ jobs:
             --max-workers=2 \
             -Dorg.gradle.jvmargs=-Xmx4G
 
-      - name: Find and validate the Minecraft 26.2 production JAR
+      # --------------------------------------------------
+      # 6. VERIFY PRODUCTION JAR
+      # --------------------------------------------------
+
+      - name: Validate production JAR
         id: package
         working-directory: ${{ steps.locate.outputs.dir }}
         shell: bash
         run: |
           set -euo pipefail
 
-          OUTPUT_DIR="versions/26.2/build/libs"
+          OUTPUT="versions/26.2/build/libs"
+          EXPECTED="$OUTPUT/minefy-fabric-2.3.7+26.2.jar"
 
-          if [[ ! -d "$OUTPUT_DIR" ]]; then
-            echo "::error::Expected output directory not found: $OUTPUT_DIR"
-            find versions -maxdepth 4 -type d -path '*/build/libs' -print || true
+          if [[ ! -s "$EXPECTED" ]]; then
+            echo "::error::Expected production JAR not found: $EXPECTED"
+
+            find versions/26.2/build \
+              -type f \
+              -name '*.jar' \
+              -print || true
+
             exit 1
           fi
 
-          EXPECTED_JAR="$OUTPUT_DIR/minefy-fabric-2.3.7+26.2.jar"
+          echo "Production JAR found:"
+          ls -lh "$EXPECTED"
 
-          if [[ -f "$EXPECTED_JAR" ]]; then
-            JAR_PATH="$EXPECTED_JAR"
-          else
-            mapfile -t JARS < <(
-              find "$OUTPUT_DIR" -maxdepth 1 -type f \
-                -name 'minefy-fabric-*.jar' \
-                ! -name '*-sources.jar' \
-                ! -name '*-javadoc.jar' \
-                ! -name '*-dev*' \
-                -print | sort
-            )
+          python3 tools/validate_minefy_abi.py "$EXPECTED"
 
-            if [[ ${#JARS[@]} -ne 1 ]]; then
-              echo "::error::Expected one production JAR; found ${#JARS[@]}"
-              find "$OUTPUT_DIR" -maxdepth 1 -type f -print || true
-              exit 1
-            fi
+          python3 tools/validate_minefy_performance.py "$EXPECTED"
 
-            JAR_PATH="${JARS[0]}"
-          fi
+          python3 tools/validate_minefy_video.py --jar "$EXPECTED"
 
-          echo "Validating: $JAR_PATH"
+          python3 - "$EXPECTED" <<'PYTHON'
+          import json
+          import sys
+          import zipfile
+          from pathlib import Path
 
-          python3 tools/validate_minefy_abi.py "$JAR_PATH"
-          python3 tools/validate_minefy_performance.py "$JAR_PATH"
-          python3 tools/validate_minefy_video.py --jar "$JAR_PATH"
+          path = Path(sys.argv[1])
 
-          FINAL_JAR="$GITHUB_WORKSPACE/Minefy-2.3.7-Minecraft-26.2.jar"
-          cp "$JAR_PATH" "$FINAL_JAR"
-          sha256sum "$FINAL_JAR" > "$FINAL_JAR.sha256"
+          with zipfile.ZipFile(path) as jar:
+              bad = jar.testzip()
 
-          echo "jar_file=Minefy-2.3.7-Minecraft-26.2.jar" >> "$GITHUB_OUTPUT"
+              if bad:
+                  raise SystemExit(f"Corrupt JAR entry: {bad}")
 
-      - name: Upload the compiled Minefy JAR
-        uses: actions/upload-artifact@v7
+              metadata = json.loads(jar.read("fabric.mod.json"))
+
+              if metadata.get("version") != "2.3.7+26.2":
+                  raise SystemExit(
+                      f"Unexpected version: {metadata.get('version')}"
+                  )
+
+              required = [
+                  "fabric.mod.json",
+                  "info/u_team/music_player/minefy/ui/MinefyScreen.class",
+                  "dependencies/musicplayer-lavaplayer.jar.packed",
+                  "dependencies/musicplayer-video.jar.packed",
+              ]
+
+              names = set(jar.namelist())
+
+              missing = [entry for entry in required if entry not in names]
+
+              if missing:
+                  raise SystemExit(
+                      "Missing JAR entries: " + ", ".join(missing)
+                  )
+
+          print("PASS: JAR integrity")
+          print("PASS: Minecraft 26.2 mod version")
+          print("PASS: Embedded audio and video modules")
+          PYTHON
+
+          FINAL="$GITHUB_WORKSPACE/Minefy-2.3.7-Minecraft-26.2.jar"
+
+          cp "$EXPECTED" "$FINAL"
+
+          sha256sum "$FINAL" > "$FINAL.sha256"
+
+          echo "jar_path=$FINAL" >> "$GITHUB_OUTPUT"
+
+      # --------------------------------------------------
+      # 7. UPLOAD FINAL ARTIFACT
+      # --------------------------------------------------
+
+      - name: Upload verified Minefy JAR
+        uses: actions/upload-artifact@v4
         with:
           name: Minefy-2.3.7-Minecraft-26.2
           path: |
-            ${{ steps.package.outputs.jar_file }}
-            ${{ steps.package.outputs.jar_file }}.sha256
+            ${{ steps.package.outputs.jar_path }}
+            ${{ steps.package.outputs.jar_path }}.sha256
           if-no-files-found: error
           retention-days: 30
+
+      # --------------------------------------------------
+      # 8. SAVE DIAGNOSTICS IF SOMETHING FAILS
+      # --------------------------------------------------
+
+      - name: Upload Gradle diagnostic reports
+        if: failure() && steps.locate.outputs.dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minefy-2.3.7-build-diagnostics
+          path: |
+            ${{ steps.locate.outputs.dir }}/build/reports/**
+            ${{ steps.locate.outputs.dir }}/versions/26.2/build/reports/**
+            ${{ steps.locate.outputs.dir }}/musicplayer-lavaplayer/build/reports/**
+            ${{ steps.locate.outputs.dir }}/musicplayer-video/build/reports/**
+          if-no-files-found: ignore
+          retention-days: 7
